@@ -108,6 +108,7 @@ public sealed class AudioPlayer : IDisposable
     public string? SpeakerForSentence(int sentenceIdx) => _speakerNames.TryGetValue(sentenceIdx, out var s) ? s : null;
     private string? _configuredVoiceSpec;
     private int _loadedPlayerSentence = -1;
+    private volatile SpeechStartMonitor? _speechStart;
     private string? _loadedPlayerAudioKey;
     private string _language = "zh-Hans";
     private string? _selectedKokoroId;
@@ -1085,11 +1086,35 @@ public sealed class AudioPlayer : IDisposable
             try
             {
                 int totalMs = CurrentSentenceDurationMs;
-                int actualMs = Math.Clamp((int)(_player.PlaybackSession.Position.TotalMilliseconds / Math.Max(0.5, _rate)), 0, totalMs);
+                int positionMs = (int)_player.PlaybackSession.Position.TotalMilliseconds;
+                int actualMs = Math.Clamp((int)(positionMs / Math.Max(0.5, _rate)), 0, totalMs);
+                var start = _speechStart;
+                bool resumeHighlight = false;
+                if (start is not null && _loadedPlayerSentence == _currentIndex)
+                {
+                    var action = start.Observe(Environment.TickCount64, positionMs);
+                    if (action == SpeechStartMonitor.Action.Wait) return;
+                    if (action == SpeechStartMonitor.Action.HoldHighlight)
+                    {
+                        SentenceProgressSynced?.Invoke(_currentIndex, totalMs, actualMs, false);
+                        return;
+                    }
+                    if (action is SpeechStartMonitor.Action.Retry or SpeechStartMonitor.Action.Pause)
+                    {
+                        // MediaEnded may have won the race on the playback thread.
+                        if (Interlocked.CompareExchange(ref _speechStart, null, start) != start) return;
+                        if (action == SpeechStartMonitor.Action.Retry)
+                            _ = SpeakCurrentAsync(retry: true);
+                        else
+                            PauseFailedSentence("音频播放未能启动，请检查播放设备后重试");
+                        return;
+                    }
+                    resumeHighlight = action == SpeechStartMonitor.Action.Sync;
+                }
                 double predictedMs = _lastSyncedSentence == _currentIndex
                     ? Math.Min(totalMs, _lastSyncedElapsedMs + (DateTime.UtcNow - _lastSyncedAtUtc).TotalMilliseconds)
                     : -1_000.0;
-                if (Math.Abs(actualMs - predictedMs) >= 45.0)
+                if (resumeHighlight || Math.Abs(actualMs - predictedMs) >= 45.0)
                 {
                     _lastSyncedSentence = _currentIndex;
                     _lastSyncedElapsedMs = actualMs;
@@ -1858,6 +1883,7 @@ public sealed class AudioPlayer : IDisposable
     public void Pause()
     {
         if (!_playing) return;
+        _speechStart = null;
         _playing = false;
         _pausedAtSentenceEnd = false;
         _cts?.Cancel();
@@ -1975,6 +2001,7 @@ public sealed class AudioPlayer : IDisposable
             _ = SpeakCurrentAsync();
             return;
         }
+        _speechStart = new SpeechStartMonitor(Environment.TickCount64, false);
         _player.PlaybackSession.PlaybackRate = _rate;
         _player.Play();
         if (_currentRawDurationMs > 0)
@@ -2022,6 +2049,7 @@ public sealed class AudioPlayer : IDisposable
                 try
                 {
                     _player.PlaybackSession.Position = System.TimeSpan.Zero;
+                    _speechStart = new SpeechStartMonitor(Environment.TickCount64, false);
                     _player.PlaybackSession.PlaybackRate = _rate;
                     _player.Play();
                     SentenceStarted?.Invoke(_currentIndex, durMs, true);
@@ -2601,6 +2629,7 @@ public sealed class AudioPlayer : IDisposable
 
     private void StopInternal(bool notify, bool clearAudioCache = true)
     {
+        _speechStart = null;
         _cts?.Cancel();
         _cts?.Dispose();
         _cts = null;
@@ -3048,8 +3077,19 @@ public sealed class AudioPlayer : IDisposable
         }
     }
 
-    private async Task SpeakCurrentAsync()
+    private void PauseFailedSentence(string message)
     {
+        Pause();
+        _loadedPlayerSentence = -1;
+        _loadedPlayerAudioKey = null;
+        _currentRawDurationMs = 0;
+        try { _player.Source = null; } catch { }
+        SynthesisError?.Invoke(message);
+    }
+
+    private async Task SpeakCurrentAsync(bool retry = false)
+    {
+        _speechStart = null;
         _cts?.Cancel();
         _cts?.Dispose();
         var cts = new CancellationTokenSource();
@@ -3073,6 +3113,7 @@ public sealed class AudioPlayer : IDisposable
 
             try
             {
+                if (retry) _player.Source = null;
                 string recentKey = BuildRecentAudioKey(_currentIndex, text);
                 PreparedClip? clip = null;
                 PrefetchedClip<PreparedClip>? prefetched;
@@ -3123,15 +3164,18 @@ public sealed class AudioPlayer : IDisposable
 
                 _loadedPlayerSentence = _currentIndex;
                 _loadedPlayerAudioKey = recentKey;
+                // Start exactly once, after setting the rate for the new source.
+                _player.AutoPlay = false;
                 _player.Source = clip.Source;
                 _player.PlaybackSession.PlaybackRate = _rate;
                 UpdateSmtcMetadata();
+                _speechStart = new SpeechStartMonitor(Environment.TickCount64, retry);
                 _player.Play();
                 SentenceStarted?.Invoke(_currentIndex, durMs, true);
                 ScheduleLookaheadDebounced(_currentIndex + 1);
                 return;
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
                 return;
             }
@@ -3140,11 +3184,9 @@ public sealed class AudioPlayer : IDisposable
                 if (token.IsCancellationRequested) return;
                 // Never silently substitute a single sentence with Windows system robot voice or skip ahead;
                 // pause cleanly on the current sentence and let the listener retry or switch voices explicitly.
-                Pause();
-                _loadedPlayerSentence = -1;
-                _loadedPlayerAudioKey = null;
-                try { _player.Source = null; } catch { }
-                SynthesisError?.Invoke(UserErrorFormatter.Format(ex, "朗读暂时中断，请重试或切换其他声音"));
+                PauseFailedSentence(ex is OperationCanceledException
+                    ? "朗读准备超时，请重试或切换其他声音"
+                    : UserErrorFormatter.Format(ex, "朗读暂时中断，请重试或切换其他声音"));
                 return;
             }
         }
@@ -3159,6 +3201,9 @@ public sealed class AudioPlayer : IDisposable
     private void OnMediaEnded(MediaPlayer sender, object args)
     {
         if (!_playing) return;
+        var endedRequest = _cts;
+        if (!IsUsingPairedRecording && _loadedPlayerSentence != _currentIndex) return;
+        _speechStart = null;
 
         // Paired recording track ended -> advance to next file seamlessly, or stop cleanly at end of audiobook
         if (IsUsingPairedRecording && _pairedRecording is not null)
@@ -3275,7 +3320,7 @@ public sealed class AudioPlayer : IDisposable
 
         void Advance()
         {
-            if (!_playing) return;
+            if (!_playing || !ReferenceEquals(_cts, endedRequest)) return;
             if (_stopAfterSentence)
             {
                 _stopAfterSentence = false;
