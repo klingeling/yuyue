@@ -715,6 +715,19 @@ public sealed class Win11RebuildTests : IDisposable
         Assert.Empty(global::Yuyue.UI.Library.LibraryView.ParseBookDragPayload(null));
     }
 
+    [Theory]
+    [InlineData(true, null, true)]
+    [InlineData(true, 1, true)]
+    [InlineData(false, 0, true)]
+    [InlineData(false, 2, true)]
+    [InlineData(false, null, false)]
+    public void VirtualDesktopSwitch_HidesAllReaderSlotsAndRestoresOnlyUsedSlots(
+        bool current, int? section, bool visibleOnReturn)
+    {
+        Assert.False(global::Yuyue.Reader.ReaderPagerHost.ShouldShowSlot(true, current, (uint?)section));
+        Assert.Equal(visibleOnReturn, global::Yuyue.Reader.ReaderPagerHost.ShouldShowSlot(false, current, (uint?)section));
+    }
+
     [Fact]
     public void MultiWindowFocusAndTabTearOutGuards_PreventCrossWindowFocusStealing()
     {

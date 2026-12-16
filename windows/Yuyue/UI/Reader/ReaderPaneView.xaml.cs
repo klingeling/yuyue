@@ -176,7 +176,10 @@ public sealed partial class ReaderPaneView : UserControl, IDisposable
 
     public void SetOwnerWindow(MainWindow owner)
     {
+        _ownerWindow.CloakingChanged -= _pager.SetWindowCloaked;
         _ownerWindow = owner;
+        _ownerWindow.CloakingChanged += _pager.SetWindowCloaked;
+        _pager.SetWindowCloaked(owner.IsCloaked);
         _companionWindow?.AttachOwnerWindow(owner);
     }
 
@@ -397,6 +400,8 @@ public sealed partial class ReaderPaneView : UserControl, IDisposable
             BuildGeometry,
             isHostWindowForeground: () => _ownerWindow?.IsForegroundWindow() ?? true);
         _pager.MessageReceived += OnReaderMessage;
+        _ownerWindow.CloakingChanged += _pager.SetWindowCloaked;
+        _pager.SetWindowCloaked(_ownerWindow.IsCloaked);
         _pager.CurrentNavigationFailed += msg =>
         {
             _bookOpening.Stop();
@@ -3203,6 +3208,7 @@ public sealed partial class ReaderPaneView : UserControl, IDisposable
         _pageTurnOverlay.Dispose();
         DisposeAudioPlayer();
         try { DictEntryWebView.Close(); } catch { }
+        _ownerWindow.CloakingChanged -= _pager.SetWindowCloaked;
         try { _pager.Dispose(); } catch { }
     }
 }

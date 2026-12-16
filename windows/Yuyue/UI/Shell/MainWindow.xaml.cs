@@ -151,6 +151,49 @@ public sealed partial class MainWindow : Window, IDebugScreenshotCapable
     private static readonly SubclassProc s_subclassDelegate = ShellWndProc;
     private static readonly Dictionary<IntPtr, MainWindow> s_windowByHwnd = new();
 
+    // Virtual desktop switches leave AppWindow.IsVisible true. Listen only to
+    // our process and route each notification to the matching top-level HWND.
+    private const uint EVENT_OBJECT_CLOAKED = 0x8017;
+    private const uint EVENT_OBJECT_UNCLOAKED = 0x8018;
+    private const uint DWMWA_CLOAKED = 14;
+    private delegate void WinEventProc(IntPtr hook, uint eventType, IntPtr hwnd,
+        int objectId, int childId, uint threadId, uint time);
+    private static readonly WinEventProc s_cloakCallback = OnCloakingEvent;
+    private IntPtr _cloakHook;
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr module,
+        WinEventProc callback, uint processId, uint threadId, uint flags);
+
+    [DllImport("user32.dll")]
+    private static extern bool UnhookWinEvent(IntPtr hook);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmGetWindowAttribute(IntPtr hwnd, uint attribute, out uint value, uint size);
+
+    internal bool IsCloaked { get; private set; }
+    internal event Action<bool>? CloakingChanged;
+
+    private static void OnCloakingEvent(IntPtr hook, uint eventType, IntPtr hwnd,
+        int objectId, int childId, uint threadId, uint time)
+    {
+        MainWindow? window;
+        lock (s_windowByHwnd) s_windowByHwnd.TryGetValue(hwnd, out window);
+        if (window is null || window._cloakHook != hook) return;
+        // Query the latest state when the UI queue drains, including rapid switches.
+        window.DispatcherQueue.TryEnqueue(window.RefreshCloaking);
+    }
+
+    private void RefreshCloaking()
+    {
+        if (_cloakHook == IntPtr.Zero ||
+            DwmGetWindowAttribute(_hwnd, DWMWA_CLOAKED, out uint flags, sizeof(uint)) != 0) return;
+        bool cloaked = flags != 0;
+        if (IsCloaked == cloaked) return;
+        IsCloaked = cloaked;
+        CloakingChanged?.Invoke(cloaked);
+    }
+
     public IReadOnlyList<ITabContent> Tabs => _tabs;
     public ITabContent? ActiveTab => _activeTab;
     public bool IsSettingsOpen => _activeTab?.TabKind == "settings";
@@ -291,6 +334,9 @@ public sealed partial class MainWindow : Window, IDebugScreenshotCapable
             _wmTaskbarCreated = RegisterWindowMessageW("TaskbarButtonCreated");
             lock (s_windowByHwnd) s_windowByHwnd[_hwnd] = this;
             _subclassAttached = SetWindowSubclass(_hwnd, s_subclassDelegate, ShellSubclassId, 0);
+            _cloakHook = SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED,
+                IntPtr.Zero, s_cloakCallback, (uint)System.Environment.ProcessId, 0, 0);
+            RefreshCloaking();
             _thumbToolbar = new TaskbarThumbToolbar(_hwnd);
             DispatcherQueue.TryEnqueue(UpdateTaskbarThumbToolbar);
         }
@@ -1807,6 +1853,11 @@ public sealed partial class MainWindow : Window, IDebugScreenshotCapable
         _dropOverlayAnim?.Stop();
         _dropOverlayAnim = null;
         _thumbToolbar?.Dispose();
+        if (_cloakHook != IntPtr.Zero)
+        {
+            UnhookWinEvent(_cloakHook);
+            _cloakHook = IntPtr.Zero;
+        }
         if (_subclassAttached && _hwnd != IntPtr.Zero)
         {
             lock (s_windowByHwnd) s_windowByHwnd.Remove(_hwnd);

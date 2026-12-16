@@ -42,6 +42,25 @@ public sealed class ReaderPagerHost : IDisposable
     private object? _lastSettingsPayload;
     private long _navigation;
     private bool _disposed;
+    private bool _windowCloaked;
+
+    // WebView2's composition windows can remain hit-testable on another virtual
+    // desktop even when Windows has cloaked the owner. Hide every loaded slot,
+    // including transparent neighbors, without discarding the chapter cache.
+    internal void SetWindowCloaked(bool cloaked)
+    {
+        if (_disposed || _windowCloaked == cloaked) return;
+        _windowCloaked = cloaked;
+        foreach (var slot in _pool)
+            UpdateVisibility(slot);
+    }
+
+    internal static bool ShouldShowSlot(bool cloaked, bool current, uint? section) =>
+        !cloaked && (current || section.HasValue);
+
+    private void UpdateVisibility(Slot slot) =>
+        slot.View.Visibility = ShouldShowSlot(_windowCloaked, ReferenceEquals(slot, _current), slot.Section)
+            ? Visibility.Visible : Visibility.Collapsed;
 
     public bool IsInitialized => _current is not null;
     public bool CurrentIsReady => _current?.IsReady == true;
@@ -124,6 +143,9 @@ public sealed class ReaderPagerHost : IDisposable
             HorizontalAlignment = HorizontalAlignment.Stretch,
             VerticalAlignment = VerticalAlignment.Stretch,
             DefaultBackgroundColor = Colors.Transparent,
+            // Not in _pool during EnsureCoreWebView2Async. Stay hidden until
+            // activation or preload applies the latest desktop state.
+            Visibility = Visibility.Collapsed,
             Opacity = 0,
             IsHitTestVisible = false,
             IsTabStop = false,
@@ -158,8 +180,6 @@ public sealed class ReaderPagerHost : IDisposable
             host.Dispose();
             throw new ObjectDisposedException(nameof(ReaderPagerHost));
         }
-        if (_current is not null && !ReferenceEquals(slot, _current))
-            wv.Visibility = Visibility.Collapsed;
         _pool.Add(slot);
         return slot;
     }
@@ -170,7 +190,7 @@ public sealed class ReaderPagerHost : IDisposable
         foreach (var s in _pool)
         {
             bool isCur = ReferenceEquals(s, active);
-            s.View.Visibility = isCur || s.Section is not null ? Visibility.Visible : Visibility.Collapsed;
+            UpdateVisibility(s);
             s.View.Opacity = isCur ? 1.0 : 0.0;
             s.View.IsHitTestVisible = isCur;
             s.View.IsTabStop = isCur;
@@ -199,7 +219,7 @@ public sealed class ReaderPagerHost : IDisposable
     private void FocusActiveWebViewIfSafe(WebView2? view)
     {
         var xamlRoot = _container.XamlRoot;
-        bool isForeground = _isHostWindowForeground?.Invoke() ?? true;
+        bool isForeground = !_windowCloaked && (_isHostWindowForeground?.Invoke() ?? true);
         bool inTextInput = xamlRoot is not null
             && FocusManager.GetFocusedElement(xamlRoot) is TextBox or PasswordBox or RichEditBox;
         bool hasModalOrFlyout = xamlRoot is not null && YYChrome.HasBlockingModalOrFlyoutOpen(xamlRoot);
@@ -277,7 +297,7 @@ public sealed class ReaderPagerHost : IDisposable
 
     private async Task ActivatePreloadedAsync(Slot slot, uint section, bool joinAtEnd, int? carry, long navigation)
     {
-        slot.View.Visibility = Visibility.Visible;
+        UpdateVisibility(slot);
         try
         {
             await slot.Host.ClearTransientOverlaysAsync();
@@ -422,7 +442,7 @@ public sealed class ReaderPagerHost : IDisposable
         slot.JoinAtEnd = atEnd;
         slot.PendingSettings = _lastSettingsPayload;
         slot.View.Opacity = 0;
-        slot.View.Visibility = Visibility.Visible;
+        UpdateVisibility(slot);
         try
         {
             slot.Host.LoadSection(_bookId, sec);
