@@ -4,6 +4,7 @@ namespace Yuyue.Speech;
 // repeatedly restart the reader's highlight while the clock is stationary.
 internal sealed class SpeechStartMonitor(long startedMs, bool retry)
 {
+    internal const int TimeoutMs = 1000;
     internal enum Action { Normal, Wait, HoldHighlight, Sync, Retry, Pause }
 
     private long _lastMovementMs = startedMs;
@@ -29,7 +30,7 @@ internal sealed class SpeechStartMonitor(long startedMs, bool retry)
         }
 
         long idleMs = nowMs - _lastMovementMs;
-        if (idleMs >= 3000) return retry ? Action.Pause : Action.Retry;
+        if (idleMs >= TimeoutMs) return retry ? Action.Pause : Action.Retry;
         if (_held || idleMs < 300) return Action.Wait;
         _held = true;
         return Action.HoldHighlight;

@@ -3087,7 +3087,35 @@ public sealed class AudioPlayer : IDisposable
         SynthesisError?.Invoke(message);
     }
 
-    private async Task SpeakCurrentAsync(bool retry = false)
+    // MediaSource.OpenAsync prepares the clip, but the player still has to
+    // open it after Source changes. Don't race that transition with Play().
+    internal static async Task<bool> OpenSpeechSourceAsync(MediaPlayer player, MediaSource source, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        var opened = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        void OnOpened(MediaPlayer sender, object args) => opened.TrySetResult(true);
+        void OnFailed(MediaPlayer sender, MediaPlayerFailedEventArgs args) => opened.TrySetResult(false);
+
+        player.AutoPlay = false;
+        player.MediaOpened += OnOpened;
+        player.MediaFailed += OnFailed;
+        try
+        {
+            player.Source = source;
+            return await opened.Task.WaitAsync(System.TimeSpan.FromMilliseconds(SpeechStartMonitor.TimeoutMs), token);
+        }
+        catch (TimeoutException)
+        {
+            return false;
+        }
+        finally
+        {
+            player.MediaOpened -= OnOpened;
+            player.MediaFailed -= OnFailed;
+        }
+    }
+
+    private async Task SpeakCurrentAsync(bool retry = false, bool previousEnded = false)
     {
         _speechStart = null;
         _cts?.Cancel();
@@ -3099,7 +3127,10 @@ public sealed class AudioPlayer : IDisposable
         _loadedPlayerSentence = -1;
         _loadedPlayerAudioKey = null;
         lock (_prefetchLock) CancelLookaheadDelayLocked();
-        try { _player.Pause(); } catch { }
+        if (!previousEnded)
+        {
+            try { _player.Pause(); } catch { }
+        }
 
         while (_currentIndex >= 0 && _currentIndex < _sentences.Count)
         {
@@ -3155,6 +3186,16 @@ public sealed class AudioPlayer : IDisposable
                     throw new UserFacingException("当前句子未能合成声音，请重试或切换其他声音");
                 }
 
+                var start = new SpeechStartMonitor(Environment.TickCount64, retry);
+                bool opened = await OpenSpeechSourceAsync(_player, clip.Source, token);
+                if (token.IsCancellationRequested || !_playing) return;
+                if (!opened)
+                {
+                    if (retry) PauseFailedSentence("音频播放未能启动，请检查播放设备后重试");
+                    else await SpeakCurrentAsync(retry: true);
+                    return;
+                }
+
                 _currentRawDurationMs = clip.RawDurationMs;
                 _sentenceStartedUtc = DateTime.UtcNow;
                 int durMs = CurrentSentenceDurationMs;
@@ -3164,12 +3205,9 @@ public sealed class AudioPlayer : IDisposable
 
                 _loadedPlayerSentence = _currentIndex;
                 _loadedPlayerAudioKey = recentKey;
-                // Start exactly once, after setting the rate for the new source.
-                _player.AutoPlay = false;
-                _player.Source = clip.Source;
                 _player.PlaybackSession.PlaybackRate = _rate;
                 UpdateSmtcMetadata();
-                _speechStart = new SpeechStartMonitor(Environment.TickCount64, retry);
+                _speechStart = start;
                 _player.Play();
                 SentenceStarted?.Invoke(_currentIndex, durMs, true);
                 ScheduleLookaheadDebounced(_currentIndex + 1);
@@ -3353,7 +3391,7 @@ public sealed class AudioPlayer : IDisposable
             if (nextIdx < _sentences.Count)
             {
                 _currentIndex = nextIdx;
-                _ = SpeakCurrentAsync();
+                _ = SpeakCurrentAsync(previousEnded: true);
             }
             else
             {
