@@ -127,7 +127,7 @@ if ($Arch -eq "x64") {
 $BindgenCs = Get-Command "uniffi-bindgen-cs" -ErrorAction SilentlyContinue
 if (-not $BindgenCs) {
     Write-Host "▸ Installing uniffi-bindgen-cs (v0.12.0+v0.32.0)..."
-    cargo install uniffi-bindgen-cs --git https://github.com/NordSecurity/uniffi-bindgen-cs --tag v0.12.0+v0.32.0
+    cargo install uniffi-bindgen-cs --locked --git https://github.com/NordSecurity/uniffi-bindgen-cs --tag v0.12.0+v0.32.0
     if ($LASTEXITCODE -ne 0) { throw "Failed to install uniffi-bindgen-cs" }
 }
 
