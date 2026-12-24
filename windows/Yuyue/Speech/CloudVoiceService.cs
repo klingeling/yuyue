@@ -165,17 +165,6 @@ public sealed record CloudVoiceActing(
         else if (seg.Mood != CastMood.Neutral)
             instParts.Add($"情绪：{MoodLabel(seg.Mood)}");
 
-        string? emotion = seg.Mood switch
-        {
-            CastMood.Happy => "happy",
-            CastMood.Angry or CastMood.Shout => "angry",
-            CastMood.Sad => "sad",
-            CastMood.Tense => "fearful",
-            CastMood.Calm or CastMood.Warm or CastMood.Soft or CastMood.Whisper or CastMood.Tender => "calm",
-            CastMood.Mocking => "disgusted",
-            _ => null,
-        };
-
         string? azureStyle = seg.Mood switch
         {
             CastMood.Happy => "cheerful",
@@ -210,7 +199,7 @@ public sealed record CloudVoiceActing(
             Tail: "",
             Style: azureStyle,
             Degree: seg.Mood is CastMood.Shout or CastMood.Angry ? 1.3 : 1.0,
-            Emotion: emotion,
+            Emotion: CloudVoiceService.MapMiniMaxEmotion(seg.Mood),
             Direction: dir,
             PrevContext: string.IsNullOrWhiteSpace(seg.PrevContext) ? null : seg.PrevContext.Trim());
         return acting.IsFlat ? null : acting;
@@ -3386,15 +3375,14 @@ public sealed class CloudVoiceService
         return ("FunAudioLLM/CosyVoice2-0.5B", id);
     }
 
-    internal static string? MapMiniMaxEmotion(ActEmotion emotion, int level) => level <= 0 ? null : emotion switch
+    internal static string? MapMiniMaxEmotion(CastMood mood) => mood switch
     {
-        ActEmotion.Joy => "happy",
-        ActEmotion.Anger => "angry",
-        ActEmotion.Sadness or ActEmotion.Weary => "sad",
-        ActEmotion.Fear or ActEmotion.Anxious => "fearful",
-        ActEmotion.Disgust => "disgusted",
-        ActEmotion.Surprise => "surprised",
-        ActEmotion.Tender => "calm",
+        CastMood.Happy => "happy",
+        CastMood.Angry or CastMood.Shout => "angry",
+        CastMood.Sad => "sad",
+        CastMood.Tense => "fearful",
+        CastMood.Calm or CastMood.Warm or CastMood.Soft or CastMood.Whisper or CastMood.Tender => "calm",
+        CastMood.Mocking => "disgusted",
         _ => null,
     };
 
